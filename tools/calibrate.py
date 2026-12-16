@@ -6,14 +6,19 @@ TDX 的臺中市班表只有起點發車時刻，各站時間要靠
 官方預估到站快照（同一輛車到前後各站的預估秒數差），算出每個路線方向
 「官方 ÷ 公式」的比值中位數，build_data.py 再依比值調整。
 
-用法：python3 tools/calibrate.py          # 需先跑過 build_data.py（要用 data/bus.json 的站序與里程）
-      python3 tools/calibrate.py --check  # 交叉驗證：一半車輛校正、另一半檢驗
+行車時間隨時段差很多（2026-12-16 23:10 的夜間快照比 11/13 16:23 的日間快照快約 17%），
+所以依快照時間（檔名的 HHMM）分「日間」與「夜間」兩個時段各自校正。
+某個時段沒有快照時，沿用另一個時段的比值。
+
+用法：python3 tools/fetch_tdx.py --eta      # 先抓一份快照到 raw/eta/
+      python3 tools/calibrate.py --check    # 交叉驗證：各時段一半車輛校正、另一半檢驗
+      python3 tools/calibrate.py            # 寫入 data/calib.json（需先跑過 build_data.py）
 """
 import json, pathlib, statistics as st, sys, zlib, collections
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools"))
-from build_data import SEG_BASE, SEG_PER_M, factor  # noqa: E402
+from build_data import SEG_BASE, SEG_PER_M, BANDS, band_of, factor  # noqa: E402
 
 DATA, OUT, ETA = ROOT / "data" / "bus.json", ROOT / "data" / "calib.json", ROOT / "raw" / "eta"
 
@@ -23,12 +28,20 @@ def base_secs(dr, i, j):
     return SEG_BASE * (j - i) + SEG_PER_M * (dr["o"][j] - dr["o"][i])
 
 
+def snapshot_band(name):
+    """檔名 YYYYMMDD-HHMM.json → 時段索引。"""
+    hhmm = name.split("-")[1][:4]
+    return band_of(int(hhmm[:2]) * 60 + int(hhmm[2:]))
+
+
 def observations():
-    """[(路線方向, 車牌, [(站索引, 官方秒數), ...]), ...]"""
+    """{時段: [(路線方向, 車牌, 方向資料, [(站索引, 官方秒數), ...]), ...]}, {時段: [檔名]}"""
     data = json.loads(DATA.read_text())
     dirs = {(r["id"], d["d"]): d for r in data["routes"] for d in r["dirs"]}
-    out, files = [], sorted(ETA.glob("*.json"))
-    for f in files:
+    out, files = collections.defaultdict(list), collections.defaultdict(list)
+    for f in sorted(ETA.glob("*.json")):
+        b = snapshot_band(f.name)
+        files[b].append(f.name)
         obs = collections.defaultdict(dict)
         for e in json.loads(f.read_text()):
             if e.get("EstimateTime") is None or not e.get("PlateNumb"):
@@ -41,8 +54,8 @@ def observations():
             q2i = {q: i for i, q in enumerate(dr["q"])}
             ix = sorted((q2i[s], v) for s, v in m.items() if s in q2i)
             if len(ix) >= 2:
-                out.append((f"{rid}:{d}", plate, dr, ix))
-    return out, [f.name for f in files]
+                out[b].append((f"{rid}:{d}", f"{f.name}:{plate}", dr, ix))
+    return out, files
 
 
 def fit(obs):
@@ -53,8 +66,8 @@ def fit(obs):
         if b > a and mt > 0:
             ratios[key].append((b - a) / mt)
             allr.append((b - a) / mt)
-    g = st.median(allr)
-    return {"g": round(g, 3), "k": {k: [round(st.median(v), 3), len(v)] for k, v in sorted(ratios.items())}}
+    return {"g": round(st.median(allr), 3), "n": len(allr),
+            "k": {k: [round(st.median(v), 3), len(v)] for k, v in sorted(ratios.items())}}
 
 
 def errors(obs, calib):
@@ -69,15 +82,14 @@ def errors(obs, calib):
 
 
 def report(name, errs):
-    def line(sel):
-        v = [e for off, e in errs if sel(off)]
+    def line(lo, hi):
+        v = [e for off, e in errs if lo * 60 <= off < hi * 60]
         if not v:
             return "—"
         a = sorted(abs(x) for x in v)
-        return f"中位 {st.median(a) / 60:.1f} 分、九成內 {a[int(.9 * len(a))] / 60:.1f} 分（偏差 {st.median(v) / 60:+.1f}，n={len(v)}）"
-    print(f"{name}")
-    for lo, hi in ((0, 10), (10, 20), (20, 40), (40, 999)):
-        print(f"  官方 {lo}–{hi if hi < 999 else '以上'} 分：{line(lambda o: lo * 60 <= o < hi * 60)}")
+        return f"{st.median(a) / 60:.1f}／{a[int(.9 * len(a))] / 60:.1f}（{st.median(v) / 60:+.1f}）"
+    print(f"  {name:12s}" + "　".join(f"{lo}–{hi if hi < 999 else ''}分 {line(lo, hi)}"
+                                      for lo, hi in ((0, 10), (10, 20), (20, 40), (40, 999))))
 
 
 def main():
@@ -85,20 +97,29 @@ def main():
     if not obs:
         sys.exit("raw/eta/ 沒有可用的預估到站快照")
     if "--check" in sys.argv:
+        print("與官方預估的誤差：中位／九成內（偏差），單位分鐘；校正用一半車輛，檢驗用另一半")
         part = lambda p: zlib.crc32(p.encode()) % 2
-        before, after = [], []
-        for p in (0, 1):
-            train = [o for o in obs if part(o[1]) == p]
-            test = [o for o in obs if part(o[1]) != p]
-            before += errors(test, None)
-            after += errors(test, fit(train))
-        report("未校正公式 vs 官方預估", before)
-        report("校正後（另一半車輛檢驗）", after)
+        for b, o in sorted(obs.items()):
+            print(f"{BANDS[b][2]}（{', '.join(files[b])}，{len(o)} 車次）")
+            before, after = [], []
+            for p in (0, 1):
+                train = [x for x in o if part(x[1]) == p]
+                test = [x for x in o if part(x[1]) != p]
+                before += errors(test, None)
+                after += errors(test, fit(train))
+            report("未校正", before)
+            report("校正後", after)
         return
-    calib = fit(obs)
-    calib["from"] = files
-    OUT.write_text(json.dumps(calib, ensure_ascii=False, separators=(",", ":")))
-    print(f"global ratio {calib['g']}, {len(calib['k'])} route directions, from {', '.join(files)}")
+    fits = {b: fit(o) for b, o in obs.items()}
+    bands = []
+    for b, (lo, hi, name) in enumerate(BANDS):
+        src = b if b in fits else next(iter(fits))     # 沒有快照的時段沿用另一個時段
+        bands.append({**fits[src], "name": name, "from": lo, "to": hi, "files": files.get(src, []),
+                      **({"borrowed": BANDS[src][2]} if src != b else {})})
+    OUT.write_text(json.dumps({"bands": bands}, ensure_ascii=False, separators=(",", ":")))
+    for x in bands:
+        print(f"{x['name']} {x['from']:02d}–{x['to']:02d} 時：全體比值 {x['g']}，{len(x['k'])} 個路線方向，"
+              f"來源 {', '.join(x['files'])}" + (f"（沿用{x['borrowed']}）" if "borrowed" in x else ""))
 
 
 if __name__ == "__main__":

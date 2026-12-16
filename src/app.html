@@ -281,7 +281,14 @@ function project(dir, lat, lon) {
   }
   return { off, dist: best };
 }
-// 里程 → 推算行車秒數（各站之間線性內插）
+// 行車時間依官方預估到站分日間、夜間校正：dir.t 是未校正秒數，乘上該時段的比值 dir.k[時段]
+function bandOf(min) {
+  const h = Math.floor((((min % 1440) + 1440) % 1440) / 60);
+  const i = (DATA.bands || []).findIndex(([lo, hi]) => lo < hi ? lo <= h && h < hi : h >= lo || h < hi);
+  return Math.max(0, i);
+}
+const kAt = (dir, min) => dir.k ? dir.k[bandOf(min)] : 1;
+// 里程 → 未校正行車秒數（各站之間線性內插）；用的時候乘上 kAt
 function timeAtOff(dir, off) {
   const o = dir.o, t = dir.t; let i = 0;
   while (i < o.length - 2 && o[i + 1] <= off) i++;
@@ -300,7 +307,7 @@ function simBuses(sec, day) {
     const run = dir.t[dir.t.length - 1];
     for (const base of [sec, sec + 86400]) {
       for (const [dep, est] of deps) {
-        const e = base - dep * 60;
+        const e = (base - dep * 60) / kAt(dir, dep);   // 換算成未校正秒數
         if (e < 0) break;
         if (e > run) continue;
         let i = 0; while (i < dir.t.length - 2 && dir.t[i + 1] <= e) i++;
@@ -406,7 +413,7 @@ function etaFor(r, dir, i, busesOnDir) {
       return { txt: ({ 2: "交管不停靠", 3: "末班已過", 4: "今日未營運" })[e.StopStatus] || "—", cls: "", src: "tdx" };
     }
     let best = Infinity;
-    for (const b of busesOnDir) if (b.ok && b.off <= dir.o[i] + 25 && b.dist < 400) best = Math.min(best, dir.t[i] - timeAtOff(dir, b.off));
+    for (const b of busesOnDir) if (b.ok && b.off <= dir.o[i] + 25 && b.dist < 400) best = Math.min(best, (dir.t[i] - timeAtOff(dir, b.off)) * kAt(dir, ctx.sec / 60));
     if (best < Infinity) {
       const m = Math.round(best / 60);
       return m < 1 ? { txt: "進站中", cls: "soon", src: "gps", m: 0 } : { txt: "約 " + m + " 分", cls: m <= 3 ? "soon" : m <= 10 ? "near" : "", src: "gps", m };
@@ -415,7 +422,7 @@ function etaFor(r, dir, i, busesOnDir) {
   if (!hasSched(dir)) return { txt: "無班表", cls: "", src: "none" };
   // 官方發車時刻 + 推算行車時間；跨午夜改用明天的班表
   for (const [base, day] of [[0, ctx.day], [1440, ctx.next]]) for (const dep of dir[day]) {
-    const at = (dep + base) * 60 + dir.t[i];
+    const at = (dep + base) * 60 + dir.t[i] * kAt(dir, dep);
     if (at < ctx.sec) continue;
     // 先看同一時間是否落在官方班距時段（班距時段比較早開始就用班距）
     const h = hwNow(dir, ctx, i, at);
@@ -430,7 +437,7 @@ function etaFor(r, dir, i, busesOnDir) {
 function hwNow(dir, ctx, i, before) {
   const live = [], later = [];
   for (const [base, day] of [[0, ctx.day], [1440, ctx.next]]) for (const h of hwOf(dir, day)) {
-    const a = (h[2] + base) * 60 + dir.t[i], b = (h[3] + base) * 60 + dir.t[i];
+    const a = (h[2] + base) * 60 + dir.t[i] * kAt(dir, h[2]), b = (h[3] + base) * 60 + dir.t[i] * kAt(dir, h[3] - 1);
     if (b <= ctx.sec || a >= before) continue;
     (a <= ctx.sec ? live : later).push([a, b, h]);
   }

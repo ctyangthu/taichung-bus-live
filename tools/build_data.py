@@ -3,7 +3,8 @@
 
 每條路線每個方向：站序（含各站在線形上的里程與推估行車秒數）、簡化後的線形、
 平日與假日的發車時刻。TDX 的臺中市班表只有起點站發車時刻，各站時間為推算：
-相鄰兩站秒數依公式推算，再乘上 data/calib.json 依官方預估到站校正的比值。
+相鄰兩站秒數依公式推算（t，未校正），再乘上 data/calib.json 依官方預估到站校正的比值；
+比值分日間、夜間兩個時段（k，依發車時刻選用），由頁面在計算時套用。
 
 只收 TDX 公布的資料：官方沒有班表的方向就留空，不用對向班表代推；
 只公布班距的路線存班距（hw），不展開成一班一班的時刻。
@@ -18,6 +19,13 @@ KY = 110540
 SEG_BASE, SEG_PER_M = 60, 0.085
 SIMPLIFY_M = 4
 CALIB = ROOT / "data" / "calib.json"
+# 校正時段：[起, 迄（時）, 名稱]；夜間跨午夜
+BANDS = [[6, 20, "日間"], [20, 6, "夜間"]]
+
+
+def band_of(minute):
+    h = (minute // 60) % 24
+    return next(i for i, (lo, hi, _) in enumerate(BANDS) if (lo <= h < hi if lo < hi else h >= lo or h < hi))
 
 
 def factor(calib, key, prior=3):
@@ -180,7 +188,7 @@ def main():
             if len(shape) < 2:
                 shape = pts
             offs, total = stop_offsets(shape, pts)
-            k = factor(calib, f"{uid}:{d}") if calib else 1
+            ks = [round(factor(b, f"{uid}:{d}"), 3) for b in calib["bands"]] if calib else None
             tt, ids = [0], []
             for i, x in enumerate(seq):
                 key = x["StopUID"]
@@ -189,7 +197,7 @@ def main():
                     stops.append([x["StopName"]["Zh_tw"], round(pts[i][0], 5), round(pts[i][1], 5)])
                 ids.append(stop_ix[key])
                 if i:
-                    tt.append(tt[-1] + round(k * (SEG_BASE + SEG_PER_M * (offs[i] - offs[i - 1]))))
+                    tt.append(tt[-1] + round(SEG_BASE + SEG_PER_M * (offs[i] - offs[i - 1])))
             wk, we, hw = departures(scheds.get((uid, d), {}))
             dirs.append({
                 "d": d,
@@ -202,6 +210,7 @@ def main():
                 "wk": wk,
                 "we": we,
                 **({"hw": hw} if hw else {}),
+                **({"k": ks} if ks else {}),
             })
         if not dirs:
             continue
@@ -218,7 +227,8 @@ def main():
     data = {
         "built": datetime.date.today().isoformat(),
         "source": src_time[:10],
-        "calib": calib["from"] if calib else [],
+        "bands": [[b["from"], b["to"], b["name"]] for b in calib["bands"]] if calib else [],
+        "calib": sorted({f for b in calib["bands"] for f in b["files"]}) if calib else [],
         "stops": stops,
         "routes": out,
     }
