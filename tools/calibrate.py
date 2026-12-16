@@ -7,8 +7,8 @@ TDX 的臺中市班表只有起點發車時刻，各站時間要靠
 「官方 ÷ 公式」的比值中位數，build_data.py 再依比值調整。
 
 行車時間隨時段差很多（2026-12-16 23:10 的夜間快照比 11/13 16:23 的日間快照快約 17%），
-所以依快照時間（檔名的 HHMM）分「日間」與「夜間」兩個時段各自校正。
-某個時段沒有快照時，沿用另一個時段的比值。
+所以依快照時間（檔名的 HHMM）分早尖峰 06–09、日間 09–17、晚尖峰 17–20、夜間 20–06
+各自校正（時段定義在 build_data.py 的 BANDS）。尖峰沒有快照時沿用日間的比值。
 
 用法：python3 tools/fetch_tdx.py --eta      # 先抓一份快照到 raw/eta/
       python3 tools/calibrate.py --check    # 交叉驗證：各時段一半車輛校正、另一半檢驗
@@ -113,7 +113,9 @@ def main():
     fits = {b: fit(o) for b, o in obs.items()}
     bands = []
     for b, (lo, hi, name) in enumerate(BANDS):
-        src = b if b in fits else next(iter(fits))     # 沒有快照的時段沿用另一個時段
+        # 沒有快照的時段：尖峰沿用日間，其他沿用任一有資料的時段
+        day = next(i for i, x in enumerate(BANDS) if x[2] == "日間")
+        src = b if b in fits else day if day in fits else next(iter(fits))
         bands.append({**fits[src], "name": name, "from": lo, "to": hi, "files": files.get(src, []),
                       **({"borrowed": BANDS[src][2]} if src != b else {})})
     OUT.write_text(json.dumps({"bands": bands}, ensure_ascii=False, separators=(",", ":")))
