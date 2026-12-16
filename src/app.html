@@ -65,7 +65,7 @@ header h1{font-size:17px;margin:0;font-weight:700;letter-spacing:.02em;white-spa
 .sect select{border:1px solid var(--line);border-radius:6px;padding:1px 4px;background:#fff;font-weight:400}
 .note{margin:6px 12px;padding:6px 10px;background:var(--warn-bg);color:var(--warn);border-radius:8px;font-size:12.5px}
 ol.stops{list-style:none;margin:0;padding:4px 0 8px}
-ol.stops li{display:grid;grid-template-columns:74px 18px 1fr;align-items:center;padding:0 12px 0 8px;min-height:34px;cursor:pointer}
+ol.stops li{display:grid;grid-template-columns:96px 18px 1fr;align-items:center;padding:0 12px 0 8px;min-height:34px;cursor:pointer}
 ol.stops li:hover{background:var(--soft)}
 ol.stops .eta{justify-self:end;font-variant-numeric:tabular-nums;font-size:12.5px;padding:1px 7px;border-radius:999px;background:var(--bg);color:var(--mute);white-space:nowrap}
 ol.stops .eta.soon{background:#fde8e6;color:var(--bad);font-weight:700}
@@ -106,6 +106,10 @@ dialog .row button.pri{background:var(--brand);color:#fff;border-color:var(--bra
 .leaflet-popup-content{margin:10px 12px;font:13px/1.5 inherit}
 .pop b{font-size:15px}.pop .m{color:var(--mute)}
 .pop button{margin-top:6px;border:1px solid var(--brand);background:var(--brand);color:#fff;border-radius:6px;padding:2px 10px}
+.etabtn{display:flex;align-items:center;gap:8px;padding:2px 14px 8px;font-size:12px;color:var(--mut,#5b6b63)}
+.etabtn button{font:inherit;font-size:13px;padding:5px 10px;border-radius:6px;border:1px solid var(--line,#d6ddd9);background:#fff;cursor:pointer}
+.etabtn b{color:#b42318;font-weight:600}
+.hwrow{width:100%;font-size:13px}
 .legend{background:rgba(255,255,255,.92);border-radius:8px;padding:5px 9px;font-size:12px;box-shadow:0 1px 4px rgba(0,0,0,.2);line-height:1.6}
 .legend i{display:inline-block;width:15px;height:9px;border-radius:3px 5px 2px 2px;margin-right:5px;vertical-align:-1px;border-bottom:2px solid #26302c}
 @media (max-width:760px){
@@ -121,7 +125,7 @@ dialog .row button.pri{background:var(--brand);color:#fff;border-color:var(--bra
   <h1>台中公車動態</h1>
   <div class="seg" role="group" aria-label="資料模式">
     <button id="m-gps" aria-pressed="true">GPS 即時</button>
-    <button id="m-sim" aria-pressed="false">時刻表推估</button>
+    <button id="m-sim" aria-pressed="false">班表推算</button>
   </div>
   <span class="chip" id="status"><span class="dot"></span><span id="statustext">載入中…</span></span>
   <button class="hbtn" id="refresh" title="重新讀取公車 GPS 位置">更新 GPS</button>
@@ -197,7 +201,7 @@ let DATA, routeById = new Map(), stopNames = new Map();
 const S = {
   mode: "gps", sel: null, selDir: 0, tab: "routes",
   gps: [], gpsAt: 0, gpsErr: "", fetching: false,
-  eta: null, etaKey: "",
+  eta: null, etaKey: "", etaAt: 0, etaErr: "", etaBusy: false,
   simLive: true, simT: 0, simDay: "wk", playing: false,
   buses: [], hiStop: -1,
 };
@@ -213,10 +217,23 @@ function taipei(d = new Date()) {
 const dayType = dow => (dow === "Sat" || dow === "Sun") ? "we" : "wk";
 const hhmm = min => { min = Math.floor(min); return String(Math.floor(min / 60) % 24).padStart(2, "0") + ":" + String(min % 60).padStart(2, "0"); };
 // 目前畫面採用的時間（秒）與班表種類
+const NEXT_DOW = { Mon: "Tue", Tue: "Wed", Wed: "Thu", Thu: "Fri", Fri: "Sat", Sat: "Sun", Sun: "Mon" };
 function nowCtx() {
-  if (S.mode === "sim" && !S.simLive) return { sec: S.simT, day: S.simDay };
+  if (S.mode === "sim" && !S.simLive) return { sec: S.simT, day: S.simDay, next: S.simDay };
   const t = taipei();
-  return { sec: t.sec, day: S.mode === "sim" ? S.simDay : dayType(t.dow) };
+  if (S.mode === "sim") return { sec: t.sec, day: S.simDay, next: S.simDay };
+  return { sec: t.sec, day: dayType(t.dow), next: dayType(NEXT_DOW[t.dow]) };
+}
+/* ---------- 班表 ---------- */
+// 官方只公布班距的時段：[平日?, 假日?, 起, 迄, 最短, 最長]（分鐘）
+const hwOf = (dir, day) => (dir.hw || []).filter(h => h[day === "wk" ? 0 : 1]);
+const hwTxt = h => `每 ${h[4]}${h[5] !== h[4] ? "–" + h[5] : ""} 分`;
+const hasSched = dir => dir.wk.length || dir.we.length || dir.hw;
+// 只給「班表推算」模式模擬車輛位置用：依班距中值展開成班次
+function simDeps(dir, day) {
+  const out = dir[day].map(v => [v, false]);
+  for (const h of hwOf(dir, day)) { const step = Math.max(1, Math.round((h[4] + h[5]) / 2)); for (let v = h[2]; v < h[3]; v += step) out.push([v, true]); }
+  return out.sort((a, b) => a[0] - b[0]);
 }
 
 /* ---------- 線形 ---------- */
@@ -264,7 +281,7 @@ function project(dir, lat, lon) {
   }
   return { off, dist: best };
 }
-// 里程 → 表定行車秒數（各站之間線性內插）
+// 里程 → 推算行車秒數（各站之間線性內插）
 function timeAtOff(dir, off) {
   const o = dir.o, t = dir.t; let i = 0;
   while (i < o.length - 2 && o[i + 1] <= off) i++;
@@ -275,14 +292,14 @@ function stopIndexAt(dir, off) {
   let i = 0; while (i < dir.o.length - 1 && dir.o[i + 1] <= off + 25) i++; return i;
 }
 
-/* ---------- 車輛：時刻表推估 ---------- */
+/* ---------- 車輛：班表推算 ---------- */
 function simBuses(sec, day) {
   const out = [];
   for (const r of DATA.routes) for (const dir of r.dirs) {
-    const deps = dir[day]; if (!deps.length) continue;
+    const deps = simDeps(dir, day); if (!deps.length) continue;
     const run = dir.t[dir.t.length - 1];
     for (const base of [sec, sec + 86400]) {
-      for (const dep of deps) {
+      for (const [dep, est] of deps) {
         const e = base - dep * 60;
         if (e < 0) break;
         if (e > run) continue;
@@ -290,7 +307,7 @@ function simBuses(sec, day) {
         const f = (e - dir.t[i]) / ((dir.t[i + 1] - dir.t[i]) || 1);
         const off = dir.o[i] + f * (dir.o[i + 1] - dir.o[i]);
         const [lat, lon, az] = posAt(dir, off);
-        out.push({ sim: true, r, dir, lat, lon, az, off, dep, ok: true });
+        out.push({ sim: true, est, r, dir, lat, lon, az, off, dep, ok: true });
       }
     }
   }
@@ -305,7 +322,8 @@ function normalize(rows, at) {
     if (!r || !p || !(p.PositionLat > 20) || !(p.PositionLon > 100)) continue;
     const t = Date.parse(g.GPSTime);
     if (at - t > 15 * 60000) continue;               // 太久沒回報的車不畫
-    const dir = r.dirs.find(d => d.d === g.Direction) || r.dirs[0];
+    let dir = r.dirs.find(d => d.d === g.Direction);
+    if (!dir) dir = r.dirs.length < 2 ? r.dirs[0] : r.dirs.map(d => [project(d, p.PositionLat, p.PositionLon).dist, d]).sort((a, b) => a[0] - b[0])[0][1];
     out.push({ plate: g.PlateNumb, r, dir, lat: p.PositionLat, lon: p.PositionLon, az: g.Azimuth, speed: g.Speed,
       t, ok: g.DutyStatus !== 2 && (g.BusStatus == null || g.BusStatus === 0) });
   }
@@ -353,52 +371,73 @@ async function fetchGps(manual) {
 }
 function afterGps() {
   if (!S.gps.length && S.gpsErr && S.mode === "gps") {
-    banner(`${esc(S.gpsErr)}，暫時無法顯示 GPS 位置。<button id="b-sim">改看時刻表推估</button>　<button id="b-key">設定 TDX 金鑰</button>`);
+    banner(`${esc(S.gpsErr)}，暫時無法顯示 GPS 位置。<button id="b-sim">改看班表推算</button>　<button id="b-key">設定 TDX 金鑰</button>`);
     $("#b-sim").onclick = () => setMode("sim"); $("#b-key").onclick = openKey;
   } else if (S.mode === "gps") banner("");
   refresh();
 }
-async function fetchEta() {
-  const r = S.sel; if (!r || S.mode !== "gps" || !key()) return;
-  const k = r.id;
+async function fetchEta(manual) {
+  const r = S.sel; if (!r || S.mode !== "gps" || (!key() && !manual) || S.etaBusy) return;
+  const k = r.id; S.etaBusy = true; S.etaErr = "";
+  if (manual) drawRoute();
   try {
     const rows = await tdx(`EstimatedTimeOfArrival/City/Taichung/${encodeURIComponent(r.n)}?%24filter=${encodeURIComponent(`RouteUID eq '${r.id}'`)}&%24select=Direction,StopSequence,EstimateTime,StopStatus,NextBusTime,PlateNumb&%24format=JSON`);
     if (S.sel !== r) return;
     const m = new Map(); for (const e of rows) m.set(e.Direction + ":" + e.StopSequence, e);
-    S.eta = m; S.etaKey = k; drawRoute();
-  } catch {}
+    S.eta = m; S.etaKey = k; S.etaAt = Date.now();
+  } catch (e) { if (manual) S.etaErr = e.message === "Failed to fetch" ? "連不上 TDX" : e.message; }
+  S.etaBusy = false; if (S.sel === r) drawRoute();
 }
+const ETA_MAX_AGE = 10 * 60000;   // 官方預估超過 10 分鐘就不再採用
+const etaFresh = r => S.eta && S.etaKey === r.id && Date.now() - S.etaAt < ETA_MAX_AGE;
 
 /* ---------- 到站時間 ---------- */
-// 回傳 {txt, cls, src}；src: tdx 官方預估 / gps 依位置推估 / sch 表定推估
+// 回傳 {txt, cls, src}；src: tdx 官方預估 / gps 依 GPS 位置推算 / sch 依官方發車時刻推算 / hw 官方班距 / none 無班表
 function etaFor(r, dir, i, busesOnDir) {
   const ctx = nowCtx();
   if (S.mode === "gps") {
-    const e = S.eta && S.etaKey === r.id && S.eta.get(dir.d + ":" + dir.q[i]);
+    const e = etaFresh(r) && S.eta.get(dir.d + ":" + dir.q[i]);
     if (e) {
       if (e.EstimateTime != null) {
         const m = Math.floor(e.EstimateTime / 60);
-        return m < 1 ? { txt: "進站中", cls: "soon", src: "tdx" } : m < 3 ? { txt: "即將到站", cls: "soon", src: "tdx" } : { txt: m + " 分", cls: m <= 10 ? "near" : "", src: "tdx" };
+        return m < 1 ? { txt: "進站中", cls: "soon", src: "tdx", m: 0 } : m < 3 ? { txt: "即將到站", cls: "soon", src: "tdx", m } : { txt: m + " 分", cls: m <= 10 ? "near" : "", src: "tdx", m };
       }
-      if (e.StopStatus === 1) return { txt: e.NextBusTime ? e.NextBusTime.slice(11, 16) + " 發車" : "未發車", cls: "", src: "tdx" };
-      return { txt: ({ 2: "不停靠", 3: "末班已過", 4: "今日未營運" })[e.StopStatus] || "—", cls: "", src: "tdx" };
+      if (e.StopStatus === 1) return { txt: e.NextBusTime ? e.NextBusTime.slice(11, 16) + " 發車" : "尚未發車", cls: "", src: "tdx" };
+      return { txt: ({ 2: "交管不停靠", 3: "末班已過", 4: "今日未營運" })[e.StopStatus] || "—", cls: "", src: "tdx" };
     }
     let best = Infinity;
     for (const b of busesOnDir) if (b.ok && b.off <= dir.o[i] + 25 && b.dist < 400) best = Math.min(best, dir.t[i] - timeAtOff(dir, b.off));
     if (best < Infinity) {
       const m = Math.round(best / 60);
-      return m < 1 ? { txt: "進站中", cls: "soon", src: "gps" } : { txt: "約 " + m + " 分", cls: m <= 3 ? "soon" : m <= 10 ? "near" : "", src: "gps" };
+      return m < 1 ? { txt: "進站中", cls: "soon", src: "gps", m: 0 } : { txt: "約 " + m + " 分", cls: m <= 3 ? "soon" : m <= 10 ? "near" : "", src: "gps", m };
     }
   }
-  const deps = dir[ctx.day];
-  for (const base of [0, 1440]) for (const dep of deps) {
+  if (!hasSched(dir)) return { txt: "無班表", cls: "", src: "none" };
+  // 官方發車時刻 + 推算行車時間；跨午夜改用明天的班表
+  for (const [base, day] of [[0, ctx.day], [1440, ctx.next]]) for (const dep of dir[day]) {
     const at = (dep + base) * 60 + dir.t[i];
-    if (at >= ctx.sec) {
-      const m = Math.round((at - ctx.sec) / 60);
-      return { txt: (S.mode === "sim" && m <= 20 ? m + " 分" : hhmm(at / 60)), cls: S.mode === "sim" && m <= 3 ? "soon" : S.mode === "sim" && m <= 10 ? "near" : "", src: "sch", at };
-    }
+    if (at < ctx.sec) continue;
+    // 先看同一時間是否落在官方班距時段（班距時段比較早開始就用班距）
+    const h = hwNow(dir, ctx, i, at);
+    if (h) return h;
+    const m = Math.round((at - ctx.sec) / 60);
+    return { txt: S.mode === "sim" && m <= 20 ? "約 " + m + " 分" : "約 " + hhmm(at / 60), cls: S.mode === "sim" && m <= 3 ? "soon" : S.mode === "sim" && m <= 10 ? "near" : "", src: "sch", at };
   }
-  return { txt: "無班次", cls: "", src: "sch" };
+  return hwNow(dir, ctx, i, Infinity) || { txt: "今日已無班次", cls: "", src: "sch" };
+}
+// 官方班距時段：現在正在班距時段內就顯示「每 N 分」，稍後才開始就顯示起始時間。
+// 官方時段有重疊時（例如全天一段、另有分時段），採用較短、較精細的那段。
+function hwNow(dir, ctx, i, before) {
+  const live = [], later = [];
+  for (const [base, day] of [[0, ctx.day], [1440, ctx.next]]) for (const h of hwOf(dir, day)) {
+    const a = (h[2] + base) * 60 + dir.t[i], b = (h[3] + base) * 60 + dir.t[i];
+    if (b <= ctx.sec || a >= before) continue;
+    (a <= ctx.sec ? live : later).push([a, b, h]);
+  }
+  live.sort((x, y) => (x[1] - x[0]) - (y[1] - y[0])); later.sort((x, y) => x[0] - y[0]);
+  if (live.length) return { txt: hwTxt(live[0][2]), cls: "", src: "hw", at: ctx.sec };
+  if (later.length) return { txt: "約 " + hhmm(later[0][0] / 60) + " 起", cls: "", src: "hw", at: later[0][0] };
+  return null;
 }
 
 /* ---------- 地圖 ---------- */
@@ -481,7 +520,7 @@ map.on("click", e => {
 function busPopup(b) {
   const to = DATA.stops[b.dir.s[b.dir.s.length - 1]][0];
   const body = b.sim
-    ? `<div class="m">表定 ${hhmm(b.dep)} 發車${b.dir.mir || b.dir.est ? "（班次為推估）" : ""}</div><div class="m">位置依時刻表推估，非實際 GPS</div>`
+    ? `<div class="m">${b.est ? `依官方班距推算的班次（約 ${hhmm(b.dep)} 發車）` : `官方班表 ${hhmm(b.dep)} 發車`}</div><div class="m">位置依班表推算，不是實際 GPS</div>`
     : `<div>車牌 ${esc(b.plate)}　時速 ${b.speed ?? "–"} km/h</div><div class="m">GPS 時間 ${new Date(b.t).toLocaleTimeString("zh-TW", { timeZone: "Asia/Taipei", hour12: false })}${b.ok ? "" : "　非營運狀態"}</div>`;
   const el = L.DomUtil.create("div", "pop");
   el.innerHTML = `<b>${esc(b.r.n)}</b>　往 ${esc(to)}${body}` + (S.sel === b.r ? "" : `<button>查看路線</button>`);
@@ -519,7 +558,7 @@ $("#rl").onclick = e => { const b = e.target.closest("[data-r]"); if (b) selectR
 $("#rq").oninput = drawRouteList;
 
 function selectRoute(r, d) {
-  S.sel = r; S.selDir = d ?? r.dirs[0].d; S.hiStop = -1; S.eta = null; S.schedDay = null;
+  S.sel = r; S.selDir = d ?? r.dirs[0].d; S.hiStop = -1; S.eta = null; S.etaErr = ""; S.schedDay = null;
   setTab("routes");
   $("#routelist").hidden = true; $("#routedetail").hidden = false; $("#p-routes").scrollTop = 0;
   refresh(); drawRouteOnMap(true); fetchEta();
@@ -551,11 +590,18 @@ function drawRoute() {
   const day = S.schedDay || ctx.day, deps = dir[day], nowMin = ctx.sec / 60;
   const nextIx = day === ctx.day ? deps.findIndex(v => v >= nowMin) : -1;
   const times = deps.length ? deps.map((v, i) => `<span class="${day === ctx.day && v < nowMin ? "past" : ""}${i === nextIx ? " next" : ""}">${hhmm(v)}</span>`).join("") : "";
-  const srcNote = S.mode === "sim" ? "各站時間依起點發車時刻推估" : src.has("tdx") ? "TDX 官方預估到站" : src.has("gps") ? "依 GPS 位置與表定行車時間推估；無車輛時顯示表定時間" : "目前沒有行駛中的車輛，顯示表定時間";
+  const hws = hwOf(dir, day).map(h => `<div class="hwrow">${hhmm(h[2])}–${hhmm(h[3])}　${hwTxt(h)}一班</div>`).join("");
+  const etaOn = S.mode === "gps" && etaFresh(r);
+  const srcNote = S.mode === "sim" ? "各站時間：起點官方發車時刻加上推算的行車時間，為約略值。"
+    : etaOn ? `TDX 官方預估到站（${new Date(S.etaAt).toLocaleTimeString("zh-TW", { timeZone: "Asia/Taipei", hour12: false })} 取得）。`
+    : src.has("gps") ? "「約 N 分」依車輛 GPS 位置推算；「約 HH:MM」依起點官方發車時刻加上推算的行車時間。都是約略值。"
+    : "目前沒有回報 GPS 的車輛。「約 HH:MM」依起點官方發車時刻加上推算的行車時間，為約略值。";
   const notes = [];
-  if (dir.mir) notes.push("TDX 沒有公布這個方向的發車時刻，下列班次由對向班表加上行車時間推估。");
-  if (dir.est) notes.push("這條路線只公布班距，班次依班距推估。");
+  if (!hasSched(dir)) notes.push("TDX 沒有公布這個方向的班表，所以不顯示各站時間。");
+  else if (dir.hw && !dir.wk.length && !dir.we.length) notes.push("這條路線官方只公布班距，沒有逐班發車時刻。");
   if (S.mode === "gps" && !on.length) notes.push("這個方向目前沒有回報 GPS 的車輛。");
+  const etaBtn = S.mode === "gps" && !key() && !etaOn
+    ? `<div class="etabtn"><button id="geteta"${S.etaBusy ? " disabled" : ""}>${S.etaBusy ? "查詢中…" : "查詢官方預估到站"}</button><span>用掉 1 次免金鑰查詢額度${S.etaErr ? `　<b>${esc(S.etaErr)}</b>` : ""}</span></div>` : "";
   const html = `
     <div class="rhead" style="--rc:${dir.d === 1 ? "var(--d1)" : "var(--d0)"}">
       <div class="top"><button class="back" id="back">← 路線</button><h2>${esc(r.n)}</h2><span class="sp"></span><span class="hint" style="padding:0">${on.length} ${S.mode === "sim" ? "班" : "輛"}</span></div>
@@ -563,13 +609,16 @@ function drawRoute() {
       <div class="dirs">${r.dirs.map(d => `<button data-d="${d.d}" aria-pressed="${d === dir}">往 ${esc(DATA.stops[d.s[d.s.length - 1]][0])}</button>`).join("")}</div>
     </div>
     ${notes.map(n => `<div class="note">${n}</div>`).join("")}
-    <div class="sect">站序與到站</div><div class="hint" style="padding-top:0">${srcNote}</div>
+    <div class="sect">站序與到站</div><div class="hint" style="padding-top:0">${srcNote}</div>${etaBtn}
     <ol class="stops" style="--rc:${dir.d === 1 ? "var(--d1)" : "var(--d0)"}">${lis}</ol>
-    <div class="sect">起點發車時刻<span class="sp"></span><select id="schedday"><option value="wk"${day === "wk" ? " selected" : ""}>平日</option><option value="we"${day === "we" ? " selected" : ""}>假日</option></select></div>
-    ${times ? `<div class="times">${times}</div>` : `<div class="hint">TDX 沒有這個方向${day === "wk" ? "平日" : "假日"}的班表。</div>`}`;
+    <div class="sect">起點發車時刻（TDX 官方班表）<span class="sp"></span><select id="schedday"><option value="wk"${day === "wk" ? " selected" : ""}>平日</option><option value="we"${day === "we" ? " selected" : ""}>假日</option></select></div>
+    ${times ? `<div class="times">${times}</div>` : ""}${hws ? `<div class="times">${hws}</div>` : ""}
+    ${times || hws ? "" : `<div class="hint">TDX 沒有這個方向${day === "wk" ? "平日" : "假日"}的班表。</div>`}
+    <div class="hint">國定假日、颱風或交通管制時的班次，以客運業者公告為準。路線與班表資料：TDX，${esc(DATA.source)}。</div>`;
   if (!setHtml($("#routedetail"), html)) return;
   $("#back").onclick = clearRoute;
   $("#schedday").onchange = e => { S.schedDay = e.target.value; drawRoute(); };
+  const ge = $("#geteta"); if (ge) ge.onclick = () => fetchEta(true);
 }
 $("#routedetail").addEventListener("click", e => {
   const d = e.target.closest(".dirs [data-d]");
@@ -592,10 +641,10 @@ function drawStops() {
 }
 function drawStopDetail(n) {
   const list = stopNames.get(n), rows = list.map(x => ({ ...x, e: etaFor(x.r, x.dir, x.i, S.mode === "gps" ? busesOn(x.r, x.dir) : []) }));
-  const rank = e => e.src === "sch" ? (e.at ?? 9e9) : e.txt.includes("進站") || e.txt.includes("即將") ? 0 : (parseInt(e.txt.replace(/\D/g, "")) || 0) * 60 + nowCtx().sec;
+  const now = nowCtx().sec, rank = e => e.m != null ? now + e.m * 60 : e.at ?? 9e9;
   rows.sort((a, b) => rank(a.e) - rank(b.e));
   setHtml($("#sl"), `<div class="sect">${esc(n)}　·　${rows.length} 個路線方向</div>` + rows.map(x =>
-    `<button class="item" data-r="${x.r.id}" data-d="${x.dir.d}" data-i="${x.i}">${badge(x.r.n)}<span class="main"><div>往 ${esc(DATA.stops[x.dir.s[x.dir.s.length - 1]][0])}</div><div class="sub">第 ${x.i + 1} 站／共 ${x.dir.s.length} 站</div></span><span class="right">${esc(x.e.txt)}<small>${x.e.src === "tdx" ? "官方預估" : x.e.src === "gps" ? "GPS 推估" : "表定推估"}</small></span></button>`).join(""));
+    `<button class="item" data-r="${x.r.id}" data-d="${x.dir.d}" data-i="${x.i}">${badge(x.r.n)}<span class="main"><div>往 ${esc(DATA.stops[x.dir.s[x.dir.s.length - 1]][0])}</div><div class="sub">第 ${x.i + 1} 站／共 ${x.dir.s.length} 站</div></span><span class="right">${esc(x.e.txt)}<small>${({ tdx: "官方預估", gps: "GPS 推算", sch: "班表推算", hw: "官方班距", none: "" })[x.e.src]}</small></span></button>`).join(""));
   const st = DATA.stops[list[0].dir.s[list[0].i]];
   if (stopMarker) stopMarker.remove();
   stopMarker = L.circleMarker([st[2], st[1]], { radius: 10, color: "#b42318", weight: 3, fillOpacity: .15 }).bindTooltip(esc(n), { permanent: true, direction: "top" }).addTo(map);
@@ -613,7 +662,7 @@ function drawBusTab() {
   for (const b of S.buses) if (b.ok) by.set(b.r, (by.get(b.r) || 0) + 1);
   const rows = [...by].sort((a, b) => b[1] - a[1]);
   const total = S.buses.filter(b => b.ok).length, idle = S.buses.length - total;
-  setHtml($("#p-buses"), `<div class="sect">${S.mode === "gps" ? "回報 GPS 的營運車輛" : "表定行駛中的班次"}　${total} 輛　·　${rows.length} 條路線</div>` +
+  setHtml($("#p-buses"), `<div class="sect">${S.mode === "gps" ? "回報 GPS 的營運車輛" : "依班表推算行駛中的班次"}　${total} 輛　·　${rows.length} 條路線</div>` +
     (idle ? `<div class="hint">另有 ${idle} 輛為非營運狀態（灰色）。</div>` : "") +
     (rows.length ? rows.map(([r, n]) => `<button class="item" data-r="${r.id}">${badge(r.n)}<span class="main"><div class="sub">${esc(r.from)} ⇄ ${esc(r.to)}</div></span><span class="right">${n} 輛</span></button>`).join("") : `<div class="hint">目前沒有車輛資料。</div>`));
 }
@@ -635,7 +684,7 @@ function drawStatus() {
   const chip = $("#status"), txt = $("#statustext");
   chip.className = "chip";
   $("#refresh").hidden = S.mode !== "gps";
-  if (S.mode === "sim") { txt.textContent = `時刻表推估 · ${S.buses.length} 班行駛中`; chip.classList.add("stale"); return; }
+  if (S.mode === "sim") { txt.textContent = `班表推算 · ${S.buses.length} 班行駛中`; chip.classList.add("stale"); return; }
   if (S.fetching) { txt.textContent = "讀取 GPS…"; return; }
   if (!S.gpsAt) { txt.textContent = S.gpsErr || "尚無 GPS 資料"; chip.classList.add("err"); return; }
   const age = Date.now() - S.gpsAt, t = new Date(S.gpsAt).toLocaleTimeString("zh-TW", { timeZone: "Asia/Taipei", hour12: false });
@@ -648,7 +697,7 @@ function drawLegend() {
   $("#legend").innerHTML = S.sel
     ? S.sel.dirs.map(d => `<div><i style="background:${d.d === 1 ? COL.d1 : COL.d0}"></i>往 ${esc(DATA.stops[d.s[d.s.length - 1]][0])}</div>`).join("")
     : S.mode === "gps" ? `<div><i style="background:${COL.all}"></i>營運中（GPS）</div><div><i style="background:${COL.off}"></i>非營運</div>`
-      : `<div><i style="background:${COL.sim}"></i>表定班次（推估位置）</div>`;
+      : `<div><i style="background:${COL.sim}"></i>依班表推算的位置</div>`;
 }
 
 /* ---------- 主流程 ---------- */

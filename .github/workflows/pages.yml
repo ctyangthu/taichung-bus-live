@@ -4,9 +4,11 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+  schedule:
+    - cron: "30 19 * * *"   # 每天台灣時間 03:30 從 TDX 更新路線與班表
 
 permissions:
-  contents: read
+  contents: write
   pages: write
   id-token: write
 
@@ -25,6 +27,26 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      # 排程與手動執行時重抓 TDX；資料通過檢查才提交回 repo，失敗就沿用 repo 裡的資料
+      - name: Refresh data from TDX
+        if: github.event_name != 'push'
+        env:
+          TDX_CLIENT_ID: ${{ secrets.TDX_CLIENT_ID }}
+          TDX_CLIENT_SECRET: ${{ secrets.TDX_CLIENT_SECRET }}
+        run: |
+          cp data/bus.json "$RUNNER_TEMP/bus.old.json"
+          if python tools/fetch_tdx.py && python tools/build_data.py \
+             && python tools/check_data.py "$RUNNER_TEMP/bus.old.json" data/bus.json; then
+            if ! git diff --quiet data/bus.json; then
+              git config user.name "github-actions[bot]"
+              git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+              git commit -m "更新 TDX 路線與班表資料" data/bus.json
+              git push
+            fi
+          else
+            echo "::warning::TDX 資料更新失敗或未通過檢查，沿用 repo 裡的資料"
+            git checkout data/bus.json
+          fi
       - name: Build site
         run: python tools/build.py
       - uses: actions/configure-pages@v5

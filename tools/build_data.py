@@ -2,7 +2,11 @@
 """把 raw/ 的 TDX 臺中市公車資料整理成 data/bus.json。
 
 每條路線每個方向：站序（含各站在線形上的里程與推估行車秒數）、簡化後的線形、
-平日與假日的發車時刻。TDX 的臺中市班表只有起點站發車時刻，各站時間為推估。
+平日與假日的發車時刻。TDX 的臺中市班表只有起點站發車時刻，各站時間為推算：
+相鄰兩站秒數依公式推算，再乘上 data/calib.json 依官方預估到站校正的比值。
+
+只收 TDX 公布的資料：官方沒有班表的方向就留空，不用對向班表代推；
+只公布班距的路線存班距（hw），不展開成一班一班的時刻。
 """
 import json, math, pathlib, re, datetime
 
@@ -13,7 +17,14 @@ KY = 110540
 # 由 TDX 預估到站資料回歸而得：相鄰兩站行車秒數 ≈ SEG_BASE + SEG_PER_M × 距離
 SEG_BASE, SEG_PER_M = 60, 0.085
 SIMPLIFY_M = 4
-LAYOVER_MIN = 10
+CALIB = ROOT / "data" / "calib.json"
+
+
+def factor(calib, key, prior=3):
+    """官方預估到站 ÷ 公式 的比值；樣本少的路線方向往全體比值收斂。"""
+    g = calib["g"]
+    k, n = calib["k"].get(key, (g, 0))
+    return (k * n + g * prior) / (n + prior)
 
 
 def load(name):
@@ -112,9 +123,12 @@ def hm(s):
     return int(h) * 60 + int(m)
 
 
+WEEKDAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday")
+
+
 def departures(sched):
-    """回傳 ([平日分鐘...], [假日分鐘...], 是否由班距推估)。"""
-    wk, we, est = set(), set(), False
+    """回傳 (平日發車分鐘, 假日發車分鐘, 班距時段)。班距時段：[平日?, 假日?, 起, 迄, 最短, 最長]。"""
+    wk, we, hw = set(), set(), []
     for t in sched.get("Timetables") or []:
         st = t.get("StopTimes") or []
         if not st:
@@ -122,25 +136,20 @@ def departures(sched):
         first = min(st, key=lambda x: x.get("StopSequence", 0))
         v = hm(first.get("DepartureTime") or first.get("ArrivalTime"))
         d = t["ServiceDay"]
-        if any(d.get(k) for k in ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday")):
+        if any(d.get(k) for k in WEEKDAYS):
             wk.add(v)
         if d.get("Saturday") or d.get("Sunday"):
             we.add(v)
     for f in sched.get("Frequencys") or []:
-        est = True
         a, b = hm(f["StartTime"]), hm(f["EndTime"])
-        if b < a:
+        if b <= a:
             b += 1440
-        step = max(1, round((f["MinHeadwayMins"] + f["MaxHeadwayMins"]) / 2))
         d = f["ServiceDay"]
-        v = a
-        while v < b:
-            if any(d.get(k) for k in ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday")):
-                wk.add(v)
-            if d.get("Saturday") or d.get("Sunday"):
-                we.add(v)
-            v += step
-    return sorted(wk), sorted(we), est
+        hw.append([int(any(d.get(k) for k in WEEKDAYS)), int(bool(d.get("Saturday") or d.get("Sunday"))),
+                   a, b, f["MinHeadwayMins"], f["MaxHeadwayMins"]])
+    # TDX 有時同一時段重複列出好幾次
+    hw = [list(x) for x in {tuple(x) for x in hw}]
+    return sorted(wk), sorted(we), sorted(hw, key=lambda x: (-x[0], -x[1], x[2]))
 
 
 def natural(name):
@@ -153,6 +162,7 @@ def main():
     sor = {(s["SubRouteUID"], s["Direction"]): s for s in load("StopOfRoute")}
     shapes = {(s.get("SubRouteUID", s["RouteUID"]), s.get("Direction", 0)): s for s in load("Shape")}
     scheds = {(s["SubRouteUID"], s["Direction"]): s for s in load("Schedule")}
+    calib = json.loads(CALIB.read_text()) if CALIB.exists() else None
 
     stops, stop_ix = [], {}
     out = []
@@ -170,6 +180,7 @@ def main():
             if len(shape) < 2:
                 shape = pts
             offs, total = stop_offsets(shape, pts)
+            k = factor(calib, f"{uid}:{d}") if calib else 1
             tt, ids = [0], []
             for i, x in enumerate(seq):
                 key = x["StopUID"]
@@ -178,8 +189,8 @@ def main():
                     stops.append([x["StopName"]["Zh_tw"], round(pts[i][0], 5), round(pts[i][1], 5)])
                 ids.append(stop_ix[key])
                 if i:
-                    tt.append(tt[-1] + round(SEG_BASE + SEG_PER_M * (offs[i] - offs[i - 1])))
-            wk, we, est = departures(scheds.get((uid, d), {}))
+                    tt.append(tt[-1] + round(k * (SEG_BASE + SEG_PER_M * (offs[i] - offs[i - 1]))))
+            wk, we, hw = departures(scheds.get((uid, d), {}))
             dirs.append({
                 "d": d,
                 "s": ids,
@@ -190,18 +201,10 @@ def main():
                 "p": encode(shape),
                 "wk": wk,
                 "we": we,
-                **({"est": 1} if est else {}),
+                **({"hw": hw} if hw else {}),
             })
         if not dirs:
             continue
-        # TDX 有些路線只公布去程班表。返程以「去程發車 + 去程行車時間 + 休息」推估，並標記 mir
-        if len(dirs) == 2:
-            for a, b in ((dirs[0], dirs[1]), (dirs[1], dirs[0])):
-                if not (a["wk"] or a["we"]) and (b["wk"] or b["we"]):
-                    lag = round(b["t"][-1] / 60) + LAYOVER_MIN
-                    a["wk"] = [v + lag for v in b["wk"]]
-                    a["we"] = [v + lag for v in b["we"]]
-                    a["mir"] = 1
         out.append({
             "id": uid,
             "n": r["RouteName"]["Zh_tw"],
@@ -215,6 +218,7 @@ def main():
     data = {
         "built": datetime.date.today().isoformat(),
         "source": src_time[:10],
+        "calib": calib["from"] if calib else [],
         "stops": stops,
         "routes": out,
     }
